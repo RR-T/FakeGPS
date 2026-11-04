@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NixieClock</title>
+  <style>
+    :root{--bg:#140f0c;--fg:#f3e6d8;--muted:#a89078;--accent:#ff8a1f;--line:#3a2c22;--ok:#6dce7a;--bad:#ff6b5a}
+    *{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+    header{padding:1rem 1.1rem;border-bottom:1px solid var(--line);background:linear-gradient(180deg,#1d1510,#140f0c)}
+    h1{margin:0;font-size:1.35rem;letter-spacing:.04em;color:var(--accent)}
+    h1 span{color:var(--fg);font-weight:500}main{padding:1rem 1.1rem 2rem;max-width:42rem}
+    section{margin:0 0 1.25rem;padding:0 0 .2rem;border-bottom:1px solid var(--line)}
+    h2{margin:.2rem 0 .6rem;font-size:.95rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+    label{display:block;margin:.45rem 0 .2rem;color:var(--muted);font-size:.85rem}
+    input,select,button{font:inherit}input[type=text],input[type=password],input[type=number],select{
+    width:100%;padding:.45rem .55rem;border:1px solid var(--line);border-radius:4px;background:#1b1410;color:var(--fg)}
+    button,.btn{display:inline-block;margin:.35rem .35rem .35rem 0;padding:.45rem .8rem;border:0;border-radius:4px;
+    background:var(--accent);color:#1a1008;font-weight:600;cursor:pointer;text-decoration:none}
+    button.secondary{background:#2a211a;color:var(--fg);border:1px solid var(--line)}
+    dl{display:grid;grid-template-columns:9rem 1fr;gap:.25rem .75rem;margin:0 0 .8rem}
+    dt{color:var(--muted)}dd{margin:0}.ok{color:var(--ok)}.bad{color:var(--bad)}.row{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}
+    #msg{min-height:1.2em;margin:.4rem 0;color:var(--accent)}
+    .preview-banner{background:#2a1810;color:var(--muted);font-size:.8rem;padding:.4rem 1.1rem;border-bottom:1px solid var(--line)}
+    .preview-banner a{color:var(--accent)}
+  </style>
+</head>
+<body>
+  <div class="preview-banner">Preview only - <a href="index.html">all previews</a> · <a href="ap.html">AP portal</a></div>
+  <header><h1>NixieClock <span>FakeGPS</span></h1></header>
+  <main>
+    <div id="msg"></div>
+
+    <section>
+      <h2>Status</h2>
+      <dl>
+        <dt>Local time</dt><dd id="t">19:52:08</dd>
+        <dt>Blanked</dt><dd id="b">no</dd>
+        <dt>Last sync</dt><dd class="ok">ok</dd>
+        <dt>WiFi</dt><dd>HomeNet / 192.168.1.42</dd>
+        <dt>RSSI</dt><dd id="r">-54 dBm</dd>
+        <dt>PIR enabled</dt><dd>no</dd>
+        <dt>PIR pin</dt><dd id="p">LOW</dd>
+        <dt>Since motion</dt><dd id="m">n/a</dd>
+        <dt>Timezone</dt><dd>ip</dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>Time</h2>
+      <form onsubmit="event.preventDefault();msg.textContent='Saved (preview)';">
+        <label>Timezone (ip or IANA)</label>
+        <input name="timezone" type="text" value="ip">
+        <label>Sync interval (minutes)</label>
+        <input name="syncMin" type="number" min="1" max="1440" value="60">
+        <div class="row">
+          <button type="submit">Save</button>
+          <button class="secondary" type="button" onclick="msg.textContent='Sync requested (preview)'">Sync now</button>
+        </div>
+      </form>
+    </section>
+
+    <section>
+      <h2>PIR / blanking</h2>
+      <form onsubmit="event.preventDefault();msg.textContent='PIR settings saved (preview)';">
+        <label><input type="checkbox" name="pirEnabled" value="1"> Enable PIR blanking</label>
+        <label>PIR timeout (minutes)</label>
+        <input name="pirMin" type="number" min="1" max="10080" value="60">
+        <label>Blank time (HH)</label>
+        <input name="blankHour" type="number" min="0" max="23" value="0">
+        <label>Blank time (MM)</label>
+        <input name="blankMinute" type="number" min="0" max="59" value="0">
+        <button type="submit">Save</button>
+      </form>
+    </section>
+
+    <section>
+      <h2>Tests</h2>
+      <div class="row">
+        <button class="secondary" type="button" onclick="msg.textContent='OK 2026-11-04 19:52:10 tz=Europe/London offset=0s'">NTP / offset test</button>
+        <button class="secondary" type="button" onclick="msg.textContent='Sent real NMEA'">Send real NMEA</button>
+        <button class="secondary" type="button" onclick="msg.textContent='Sent blank NMEA'">Send blank NMEA</button>
+      </div>
+      <p style="color:var(--muted);font-size:.85rem">PIR pin updates live below via status poll.</p>
+    </section>
+
+    <section>
+      <h2>Device</h2>
+      <form onsubmit="event.preventDefault();msg.textContent='Device settings saved (preview)';">
+        <label>Portal password</label>
+        <input name="portalPassword" type="password" placeholder="leave blank to keep">
+        <label>Hostname (mDNS)</label>
+        <input name="hostname" type="text" value="nixieclock">
+        <div class="row">
+          <button type="submit">Save</button>
+          <button class="secondary" type="button" onclick="msg.textContent='Reboot (preview)'">Reboot</button>
+          <button class="secondary" type="button" onclick="msg.textContent='Would enter WiFi setup AP'">Open WiFi setup</button>
+        </div>
+      </form>
+      <p style="color:var(--muted);font-size:.85rem">Portal: http://nixieclock.local - WiFi setup also via double-reset.</p>
+    </section>
+  </main>
+  <script>
+    const msg = document.getElementById('msg');
+    let pir = false;
+    setInterval(() => {
+      pir = !pir && Math.random() > 0.7;
+      document.getElementById('p').textContent = pir ? 'HIGH' : 'LOW';
+      document.getElementById('r').textContent = (-48 - Math.floor(Math.random() * 20)) + ' dBm';
+    }, 2000);
+  </script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FakeGPS UI previews</title>
+  <style>
+    :root { --bg:#140f0c; --fg:#f3e6d8; --accent:#ff8a1f; --line:#3a2c22; --muted:#a89078; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+    main { max-width: 36rem; margin: 0 auto; padding: 2rem 1.25rem; }
+    h1 { color: var(--accent); letter-spacing: .04em; }
+    p { color: var(--muted); }
+    a.card {
+      display: block; margin: .75rem 0; padding: 1rem 1.1rem;
+      border: 1px solid var(--line); border-radius: 6px; color: var(--fg);
+      text-decoration: none; background: #1b1410;
+    }
+    a.card:hover { border-color: var(--accent); }
+    a.card strong { color: var(--accent); display: block; margin-bottom: .25rem; }
+    small { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>NixieClock FakeGPS</h1>
+    <p>Static UI previews (no ESP required). Forms are non-functional.</p>
+    <a class="card" href="lan.html">
+      <strong>LAN portal</strong>
+      Always-on config UI at nixieclock.local
+      <small> - status, time, PIR, tests, device</small>
+    </a>
+    <a class="card" href="ap.html">
+      <strong>AP / WiFiManager portal</strong>
+      Captive setup on NixieClock-AP (open SoftAP)
+      <small> - WiFi pick + portal password / hostname / timezone</small>
+    </a>
+  </main>
+</body>
+</html>

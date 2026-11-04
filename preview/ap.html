@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NixieClock - WiFi setup</title>
+  <!-- Approximate WiFiManager layout + our custom head CSS -->
+  <style>
+    :root{--wm-accent:#ff8a1f;--wm-bg:#140f0c;--wm-fg:#f3e6d8}
+    body{background:var(--wm-bg)!important;color:var(--wm-fg)!important;margin:0;font:14px/1.4 system-ui,sans-serif}
+    h1,h2,.msg{color:var(--wm-accent)!important}
+    button,.button{background:var(--wm-accent)!important;color:#1a1008!important;border:0!important}
+    a{color:var(--wm-accent)!important}
+    .wrap{max-width:22rem;margin:0 auto;padding:1rem}
+    h1{font-size:1.4rem;margin:.4rem 0 1rem}
+    button{display:block;width:100%;padding:.7rem;margin:.45rem 0;border-radius:4px;font-weight:600;cursor:pointer;font:inherit}
+    button.ghost{background:#2a211a!important;color:var(--wm-fg)!important;border:1px solid #3a2c22!important}
+    hr{border:0;border-top:1px solid #3a2c22;margin:1rem 0}
+    .ssid{display:flex;justify-content:space-between;align-items:center;padding:.45rem 0;border-bottom:1px solid #2a211a;cursor:pointer}
+    .ssid:hover{color:var(--wm-accent)}
+    .q{opacity:.7;font-size:.8rem}
+    label{display:block;margin:.5rem 0 .25rem;opacity:.75;font-size:.85rem}
+    input{width:100%;padding:.5rem;border:1px solid #3a2c22;border-radius:4px;background:#1b1410;color:var(--wm-fg);font:inherit;box-sizing:border-box}
+    .panel{display:none}
+    .panel.active{display:block}
+    .preview-banner{background:#2a1810;color:#a89078;font-size:.8rem;padding:.4rem 1rem;border-bottom:1px solid #3a2c22}
+    .preview-banner a{color:var(--wm-accent)}
+    .hint{opacity:.65;font-size:.8rem;margin-top:.75rem}
+  </style>
+</head>
+<body>
+  <div class="preview-banner">Preview only - <a href="index.html">all previews</a> · <a href="lan.html">LAN portal</a></div>
+  <div class="wrap">
+    <h1>NixieClock</h1>
+
+    <div id="menu" class="panel active">
+      <button type="button" onclick="show('wifi')">Configure WiFi</button>
+      <button class="ghost" type="button" onclick="show('wifi0')">Configure WiFi (No Scan)</button>
+      <button class="ghost" type="button" onclick="show('info')">Info</button>
+      <hr>
+      <p class="hint">Open SoftAP <strong>NixieClock-AP</strong> (no WiFi password). Custom fields appear on the WiFi save form.</p>
+    </div>
+
+    <div id="wifi" class="panel">
+      <h2>WiFi</h2>
+      <div class="ssid" onclick="pick('HomeNet', true)"><span>HomeNet</span><span class="q">████ -48</span></div>
+      <div class="ssid" onclick="pick('CafeGuest', true)"><span>CafeGuest</span><span class="q">███░ -62</span></div>
+      <div class="ssid" onclick="pick('IoT-2.4', true)"><span>IoT-2.4</span><span class="q">██░░ -71</span></div>
+      <div class="ssid" onclick="pick('OpenLab', false)"><span>OpenLab</span><span class="q">█░░░ -80</span></div>
+      <form onsubmit="event.preventDefault();alert('Would save & join WiFi (preview)');">
+        <label for="s">SSID</label>
+        <input id="s" name="s" maxlength="32" placeholder="SSID">
+        <label for="p">Password</label>
+        <input id="p" name="p" type="password" maxlength="64" placeholder="Password">
+        <hr>
+        <label for="portalPassword">Portal password</label>
+        <input id="portalPassword" name="portalPassword" type="password" value="nixie">
+        <label for="hostname">Hostname (mDNS)</label>
+        <input id="hostname" name="hostname" value="nixieclock">
+        <label for="timezone">Timezone (ip or IANA)</label>
+        <input id="timezone" name="timezone" value="ip">
+        <button type="submit">Save</button>
+        <button class="ghost" type="button" onclick="show('menu')">Back</button>
+      </form>
+    </div>
+
+    <div id="wifi0" class="panel">
+      <h2>WiFi (no scan)</h2>
+      <form onsubmit="event.preventDefault();alert('Would save & join WiFi (preview)');">
+        <label for="s2">SSID</label>
+        <input id="s2" name="s" maxlength="32" placeholder="SSID">
+        <label for="p2">Password</label>
+        <input id="p2" name="p" type="password" maxlength="64" placeholder="Password">
+        <hr>
+        <label>Portal password</label>
+        <input name="portalPassword" type="password" value="nixie">
+        <label>Hostname (mDNS)</label>
+        <input name="hostname" value="nixieclock">
+        <label>Timezone (ip or IANA)</label>
+        <input name="timezone" value="ip">
+        <button type="submit">Save</button>
+        <button class="ghost" type="button" onclick="show('menu')">Back</button>
+      </form>
+    </div>
+
+    <div id="info" class="panel">
+      <h2>Info</h2>
+      <p>Chip: ESP8266<br>AP: NixieClock-AP (open)<br>Portal IP: 192.168.4.1</p>
+      <button class="ghost" type="button" onclick="show('menu')">Back</button>
+    </div>
+  </div>
+  <script>
+    function show(id) {
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+    }
+    function pick(ssid, locked) {
+      document.getElementById('s').value = ssid;
+      const pw = document.getElementById('p');
+      pw.disabled = !locked;
+      if (!locked) pw.value = '';
+      else pw.focus();
+    }
+  </script>
+</body>
+</html>

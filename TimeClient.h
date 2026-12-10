@@ -47,7 +47,7 @@ class TimeClient {
     char tz[65];
     char resolvedTz[65];
     char posixTz[65];
-    char lastErr[64];
+    char lastErr[96];
     TzState tzState;
     unsigned long syncInterval;
     unsigned long lastIpAttemptMs;

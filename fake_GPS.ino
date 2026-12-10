@@ -148,9 +148,12 @@ bool connectWifi()
   wifiManager.setHostname(cfg.hostname);
 
   // Never prefill the password: the setup AP is open, so anyone nearby could read it.
-  paramPassword = new WiFiManagerParameter("portalPassword", "Portal password (8-32 chars, blank = keep)", "", 32);
-  paramHostname = new WiFiManagerParameter("hostname", "Hostname (mDNS)", cfg.hostname, 32);
-  paramTimezone = new WiFiManagerParameter("timezone", "Timezone (ip, IANA name or POSIX TZ)", cfg.timezone, 64);
+  WiFiManagerParameter pwParam("portalPassword", "Portal password (8-32 chars, blank = keep)", "", 32);
+  WiFiManagerParameter hostParam("hostname", "Hostname (mDNS)", cfg.hostname, 32);
+  WiFiManagerParameter tzParam("timezone", "Timezone (ip, IANA name or POSIX TZ)", cfg.timezone, 64);
+  paramPassword = &pwParam;
+  paramHostname = &hostParam;
+  paramTimezone = &tzParam;
   wifiManager.addParameter(paramPassword);
   wifiManager.addParameter(paramHostname);
   wifiManager.addParameter(paramTimezone);
@@ -175,9 +178,7 @@ bool connectWifi()
     shouldSaveWmConfig = false;
   }
 
-  delete paramPassword;
-  delete paramHostname;
-  delete paramTimezone;
+  // Parameters are locals; clear the pointers before they go out of scope.
   paramPassword = paramHostname = paramTimezone = nullptr;
 
   if (drd)

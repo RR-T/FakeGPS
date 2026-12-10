@@ -289,7 +289,7 @@ long TimeClient::utcOffsetSeconds() const
 
 String TimeClient::status() const
 {
-  char buf[200];
+  char buf[384];
   if (!hasTime())
   {
     const char *why = !s_synced              ? "waiting for first NTP sync"

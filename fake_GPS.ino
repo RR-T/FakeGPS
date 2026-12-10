@@ -1,17 +1,23 @@
-#include <ESP8266WiFi.h>
-#include <ESP8266WebServer.h>
+#include <WiFi.h>
+#include <WebServer.h>
 #include <DNSServer.h>
 #include <WiFiManager.h>
-#include <ESP8266mDNS.h>
+#include <ESPmDNS.h>
 #include <LittleFS.h>
-#include <DoubleResetDetector.h>
+// ESP_DoubleResetDetector (khoih-prog): keeps its flag in LittleFS on ESP32
+#define ESP_DRD_USE_LITTLEFS true
+#define ESP_DRD_USE_SPIFFS false
+#define ESP_DRD_USE_EEPROM false
+#define DOUBLERESETDETECTOR_DEBUG false
+#include <ESP_DoubleResetDetector.h>
 #include <time.h>
 
+#include "BoardPins.h"
+#include "Version.h"
 #include "Config.h"
 #include "TimeClient.h"
 #include "WebPortal.h"
 
-#define PIR_PIN D5
 #define DRD_TIMEOUT 10
 #define DRD_ADDRESS 0
 #define WM_AP_NAME "NixieClock-AP"
@@ -27,14 +33,16 @@ static const char *WM_HEAD_CSS =
 
 AppConfig cfg;
 TimeClient timeClient;
-ESP8266WebServer server(80);
-DoubleResetDetector drd(DRD_TIMEOUT, DRD_ADDRESS);
+WebServer server(80);
+// Created in setup() after LittleFS is mounted
+DoubleResetDetector *drd = nullptr;
 
 bool blanked = false;
 int pirPinState = 0;
 unsigned long lastMotionMs = 0;
 unsigned long lastNmeaMs = 0;
-unsigned long nextNmeaDueMs = 0;
+long lastNmeaMinute = -1;     // minute (epoch / 60) of the last timed sentence
+bool lastBlankedState = false;
 bool firstNmea = true;
 bool shouldSaveWmConfig = false;
 
@@ -49,16 +57,24 @@ void requestWifiPortal();
 void saveWmCallback();
 bool connectWifi();
 void startMdns();
+void restartMdns();
+bool mountFs();
 
 void saveWmCallback()
 {
   shouldSaveWmConfig = true;
 }
 
+bool mountFs()
+{
+  if (LittleFS.begin(false))
+    return true;
+  Serial.println(F("LittleFS mount failed, formatting..."));
+  return LittleFS.begin(true);
+}
+
 void requestWifiPortal()
 {
-  if (!LittleFS.begin())
-    LittleFS.begin();
   File f = LittleFS.open("/forceportal", "w");
   if (f)
   {
@@ -84,8 +100,10 @@ void applyWmParamsToConfig()
     const char *v = paramPassword->getValue();
     if (v && v[0])
     {
-      strncpy(cfg.portalPassword, v, sizeof(cfg.portalPassword) - 1);
-      cfg.portalPassword[sizeof(cfg.portalPassword) - 1] = '\0';
+      if (configPasswordAcceptable(v))
+        strlcpy(cfg.portalPassword, v, sizeof(cfg.portalPassword));
+      else
+        Serial.println(F("Portal password ignored: needs 8-32 chars, not the default"));
     }
   }
   if (paramHostname)
@@ -93,12 +111,13 @@ void applyWmParamsToConfig()
     const char *v = paramHostname->getValue();
     if (v && v[0])
     {
-      strncpy(cfg.hostname, v, sizeof(cfg.hostname) - 1);
-      cfg.hostname[sizeof(cfg.hostname) - 1] = '\0';
+      strlcpy(cfg.hostname, v, sizeof(cfg.hostname));
       for (char *p = cfg.hostname; *p; ++p)
       {
         if (*p >= 'A' && *p <= 'Z')
           *p = *p - 'A' + 'a';
+        else if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-'))
+          *p = '-';
       }
     }
   }
@@ -107,14 +126,17 @@ void applyWmParamsToConfig()
     const char *v = paramTimezone->getValue();
     if (v && v[0])
     {
-      strncpy(cfg.timezone, v, sizeof(cfg.timezone) - 1);
-      cfg.timezone[sizeof(cfg.timezone) - 1] = '\0';
+      strlcpy(cfg.timezone, v, sizeof(cfg.timezone));
     }
   }
 }
 
 bool connectWifi()
 {
+  // Hostname must be set before the STA interface starts
+  WiFi.setHostname(cfg.hostname);
+  WiFi.mode(WIFI_STA);
+
   WiFiManager wifiManager;
   wifiManager.setDebugOutput(true);
   wifiManager.setConfigPortalTimeout(180);
@@ -123,21 +145,22 @@ bool connectWifi()
   wifiManager.setTitle("NixieClock");
   wifiManager.setCustomHeadElement(WM_HEAD_CSS);
   wifiManager.setSaveConfigCallback(saveWmCallback);
+  wifiManager.setHostname(cfg.hostname);
 
-  paramPassword = new WiFiManagerParameter("portalPassword", "Portal password", cfg.portalPassword, 32);
+  // Never prefill the password: the setup AP is open, so anyone nearby could read it.
+  paramPassword = new WiFiManagerParameter("portalPassword", "Portal password (8-32 chars, blank = keep)", "", 32);
   paramHostname = new WiFiManagerParameter("hostname", "Hostname (mDNS)", cfg.hostname, 32);
-  paramTimezone = new WiFiManagerParameter("timezone", "Timezone (ip or IANA)", cfg.timezone, 64);
+  paramTimezone = new WiFiManagerParameter("timezone", "Timezone (ip, IANA name or POSIX TZ)", cfg.timezone, 64);
   wifiManager.addParameter(paramPassword);
   wifiManager.addParameter(paramHostname);
   wifiManager.addParameter(paramTimezone);
 
-  bool forcePortal = consumeForcePortalFlag() || drd.detectDoubleReset();
+  bool forcePortal = consumeForcePortalFlag() || (drd && drd->detectDoubleReset());
   bool ok = false;
 
   if (forcePortal)
   {
     Serial.println(F("Starting config portal (forced)"));
-    // Open SoftAP (no PSK)
     ok = wifiManager.startConfigPortal(WM_AP_NAME);
   }
   else
@@ -157,7 +180,8 @@ bool connectWifi()
   delete paramTimezone;
   paramPassword = paramHostname = paramTimezone = nullptr;
 
-  drd.stop();
+  if (drd)
+    drd->stop();
   return ok && (WiFi.status() == WL_CONNECTED);
 }
 
@@ -174,6 +198,14 @@ void startMdns()
   {
     Serial.println(F("mDNS failed"));
   }
+}
+
+// Called by the portal after the hostname changes. The DHCP hostname only
+// changes on the next WiFi connect (reboot).
+void restartMdns()
+{
+  MDNS.end();
+  startMdns();
 }
 
 void emitNmeaSentence(int hour, int minute, int second, int mday, int mon, int yearYY)
@@ -193,31 +225,29 @@ void emitNmeaSentence(int hour, int minute, int second, int mday, int mon, int y
   Serial1.println(out);
   lastNmeaMs = millis();
 
-  digitalWrite(LED_BUILTIN, HIGH);
+  digitalWrite(LED_BUILTIN, LED_ON);
   delay(40);
-  digitalWrite(LED_BUILTIN, LOW);
+  digitalWrite(LED_BUILTIN, LED_OFF);
 }
 
 void emitRealNmea()
 {
-  if (!timeClient.hasTime())
+  struct tm lt;
+  if (!timeClient.now(lt))
     return;
-  time_t t = (time_t)timeClient.GetCurrentTime();
-  struct tm *tmtime = gmtime(&t);
-  emitNmeaSentence(tmtime->tm_hour, tmtime->tm_min, tmtime->tm_sec,
-                   tmtime->tm_mday, tmtime->tm_mon + 1, tmtime->tm_year % 100);
+  emitNmeaSentence(lt.tm_hour, lt.tm_min, lt.tm_sec,
+                   lt.tm_mday, lt.tm_mon + 1, lt.tm_year % 100);
 }
 
 void emitBlankNmea()
 {
   int mday = 1, mon = 1, yearYY = 0;
-  if (timeClient.hasTime())
+  struct tm lt;
+  if (timeClient.now(lt))
   {
-    time_t t = (time_t)timeClient.GetCurrentTime();
-    struct tm *tmtime = gmtime(&t);
-    mday = tmtime->tm_mday;
-    mon = tmtime->tm_mon + 1;
-    yearYY = tmtime->tm_year % 100;
+    mday = lt.tm_mday;
+    mon = lt.tm_mon + 1;
+    yearYY = lt.tm_year % 100;
   }
   emitNmeaSentence(cfg.blankHour, cfg.blankMinute, 0, mday, mon, yearYY);
 }
@@ -240,63 +270,57 @@ static void updatePirAndBlanking()
   blanked = (millis() - lastMotionMs) > cfg.pirTimeoutMs;
 }
 
+// One sentence per minute, sent as soon as the minute rolls over (within one
+// loop pass, ~10 ms), carrying the real seconds. Also sent at once when
+// blanking starts or stops. Compares minute numbers rather than millis()
+// deadlines, so nothing goes wrong when millis() wraps after ~49.7 days.
 static void maybeEmitNmea()
 {
-  unsigned long now = millis();
-  timeClient.GetCurrentTime();
+  bool blankChanged = blanked != lastBlankedState;
+  lastBlankedState = blanked;
 
-  if (!timeClient.hasTime() && !blanked)
+  if (!timeClient.hasTime())
+  {
+    // No time yet: only a blank sentence makes sense, once a minute.
+    if (blanked && (firstNmea || blankChanged || millis() - lastNmeaMs >= 60000UL))
+    {
+      emitBlankNmea();
+      firstNmea = false;
+    }
     return;
+  }
 
-  bool due = firstNmea || (now >= nextNmeaDueMs);
-  if (!due)
+  long minute = (long)(time(nullptr) / 60);
+  if (minute == lastNmeaMinute && !blankChanged)
     return;
+  lastNmeaMinute = minute;
+  firstNmea = false;
 
   if (blanked)
     emitBlankNmea();
   else
     emitRealNmea();
-
-  firstNmea = false;
-
-  // Aim for top of next minute of the displayed clock time
-  if (blanked)
-  {
-    nextNmeaDueMs = now + 60000UL;
-  }
-  else
-  {
-    time_t t = (time_t)timeClient.GetCurrentTime();
-    struct tm *tmtime = gmtime(&t);
-    int sec = tmtime->tm_sec;
-    unsigned long waitMs = (60UL - (unsigned long)sec) * 1000UL;
-    if (waitMs < 500UL)
-      waitMs = 60000UL;
-    nextNmeaDueMs = now + waitMs;
-  }
 }
 
 void setup()
 {
   pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, HIGH);
+  digitalWrite(LED_BUILTIN, LED_ON);
   pinMode(PIR_PIN, INPUT);
-  Serial.begin(115200);
-  delay(200);
-  Serial.println();
-  Serial.println(F("NixieClock FakeGPS"));
 
-  if (!LittleFS.begin())
+  Serial.begin(115200);
+  delay(500);
+  Serial.println();
+  Serial.println(F("NixieClock FakeGPS " FW_VERSION " (XIAO ESP32S3 Plus)"));
+
+  if (!mountFs())
   {
-    Serial.println(F("Formatting LittleFS..."));
-    LittleFS.format();
-    LittleFS.begin();
+    Serial.println(F("LittleFS unavailable"));
   }
 
+  drd = new DoubleResetDetector(DRD_TIMEOUT, DRD_ADDRESS);
+
   configLoad(cfg);
-  timeClient.Setup();
-  timeClient.setTimezone(cfg.timezone);
-  timeClient.setAskFrequency(cfg.syncIntervalMs);
 
   if (!connectWifi())
   {
@@ -311,7 +335,14 @@ void setup()
   Serial.println(WiFi.RSSI());
 
   startMdns();
-  Serial1.begin(9600);
+  timeClient.begin(cfg.timezone, cfg.syncIntervalMs);
+
+  // USB CDC stays on Serial; NMEA on UART1 TX (see BoardPins.h)
+  Serial1.begin(9600, SERIAL_8N1, NMEA_RX_PIN, NMEA_TX_PIN);
+  Serial.print(F("NMEA TX GPIO"));
+  Serial.println((int)NMEA_TX_PIN);
+  Serial.print(F("PIR GPIO"));
+  Serial.println((int)PIR_PIN);
 
   static PortalRuntime portalRt;
   portalRt.cfg = &cfg;
@@ -323,28 +354,26 @@ void setup()
   portalRt.emitRealNmea = emitRealNmea;
   portalRt.emitBlankNmea = emitBlankNmea;
   portalRt.requestWifiPortal = requestWifiPortal;
+  portalRt.hostnameChanged = restartMdns;
   webPortalBegin(server, portalRt);
 
   lastMotionMs = millis();
-  timeClient.forceSync();
-  digitalWrite(LED_BUILTIN, LOW);
+  digitalWrite(LED_BUILTIN, LED_OFF);
 }
 
 void loop()
 {
-  drd.loop();
+  if (drd)
+    drd->loop();
   webPortalHandle(server);
-  MDNS.update();
   updatePirAndBlanking();
+  timeClient.loop();
   maybeEmitNmea();
 
-  if (timeClient.hasTime() && timeClient.lastSyncOk())
-  {
-    // LED off when healthy; on when stale > sync interval * 2
-    unsigned long age = millis() - timeClient.lastSyncMillis();
-    if (age > (cfg.syncIntervalMs * 2UL))
-      digitalWrite(LED_BUILTIN, HIGH);
-  }
+  // LED lit while there is no usable time or NTP has gone stale.
+  // (emitNmeaSentence() also blinks it briefly on each sentence.)
+  bool healthy = timeClient.hasTime() && timeClient.lastSyncOk();
+  digitalWrite(LED_BUILTIN, healthy ? LED_OFF : LED_ON);
 
   delay(10);
 }

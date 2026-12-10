@@ -1,10 +1,27 @@
 #include "WebPortal.h"
-#include <ESP8266WiFi.h>
+#include "Version.h"
+#include <WiFi.h>
+#include <Update.h>
+#include <esp_random.h>
+#include <esp_timer.h>
+#include <limits.h>
 #include <string.h>
 #include <time.h>
 
 static PortalRuntime *rt = nullptr;
-static ESP8266WebServer *srv = nullptr;
+static WebServer *srv = nullptr;
+
+// Per-boot token embedded in portal pages. A page on another site can make
+// the browser POST here with cached Basic-auth credentials, but cannot read
+// this token or set the X-CSRF-Token header, so state-changing requests
+// without it are refused.
+static char csrfToken[33];
+static const char *CSRF_HEADER = "X-CSRF-Token";
+
+// OTA upload state, set by the upload callback and read by the final handler.
+static bool otaGotFile = false;
+static bool otaAllowed = false;
+static String otaErr;
 
 const char *portalCss()
 {
@@ -19,21 +36,71 @@ const char *portalCss()
     "label{display:block;margin:.45rem 0 .2rem;color:var(--muted);font-size:.85rem}"
     "input,select,button{font:inherit}input[type=text],input[type=password],input[type=number],select{"
     "width:100%;padding:.45rem .55rem;border:1px solid var(--line);border-radius:4px;background:#1b1410;color:var(--fg)}"
+    "input[type=file]{max-width:100%;color:var(--fg)}progress{width:100%;accent-color:var(--accent)}"
     "button,.btn{display:inline-block;margin:.35rem .35rem .35rem 0;padding:.45rem .8rem;border:0;border-radius:4px;"
     "background:var(--accent);color:#1a1008;font-weight:600;cursor:pointer;text-decoration:none}"
     "button.secondary{background:#2a211a;color:var(--fg);border:1px solid var(--line)}"
     "dl{display:grid;grid-template-columns:9rem 1fr;gap:.25rem .75rem;margin:0 0 .8rem}"
     "dt{color:var(--muted)}dd{margin:0}.ok{color:var(--ok)}.bad{color:var(--bad)}.row{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}"
+    ".note{color:var(--muted);font-size:.85rem}"
     "#msg{min-height:1.2em;margin:.4rem 0;color:var(--accent)}";
 }
 
-static bool checkAuth()
+static bool usingDefaultPassword()
+{
+  return configUsingDefaultPassword(*rt->cfg);
+}
+
+static bool authed()
 {
   if (!rt || !rt->cfg)
     return false;
   if (!srv->authenticate("admin", rt->cfg->portalPassword))
   {
     srv->requestAuthentication();
+    return false;
+  }
+  return true;
+}
+
+static bool csrfOk()
+{
+  String t = srv->hasHeader(CSRF_HEADER) ? srv->header(CSRF_HEADER) : srv->arg("csrf");
+  return t.length() == sizeof(csrfToken) - 1 && t.equals(csrfToken);
+}
+
+static void sendPasswordRequired()
+{
+  srv->send(403, "text/plain", F("Set a new portal password first (open the portal home page)."));
+}
+
+// Read-only pages and APIs.
+static bool guardGet()
+{
+  if (!authed())
+    return false;
+  if (usingDefaultPassword())
+  {
+    sendPasswordRequired();
+    return false;
+  }
+  return true;
+}
+
+// State-changing requests: auth + CSRF token, and (unless allowed) a
+// non-default password.
+static bool guardPost(bool allowWithDefaultPassword = false)
+{
+  if (!authed())
+    return false;
+  if (!csrfOk())
+  {
+    srv->send(403, "text/plain", F("Missing or stale security token - reload the page and try again."));
+    return false;
+  }
+  if (!allowWithDefaultPassword && usingDefaultPassword())
+  {
+    sendPasswordRequired();
     return false;
   }
   return true;
@@ -50,47 +117,97 @@ static String htmlEscape(const String &in)
     else if (c == '<') out += F("&lt;");
     else if (c == '>') out += F("&gt;");
     else if (c == '"') out += F("&quot;");
+    else if (c == '\'') out += F("&#39;");
     else out += c;
   }
   return out;
 }
 
-static String formatUptime(unsigned long ms)
+static String formatDuration(uint32_t s)
 {
-  unsigned long s = ms / 1000UL;
-  unsigned long m = s / 60UL;
-  unsigned long h = m / 60UL;
   char buf[32];
-  snprintf(buf, sizeof(buf), "%luh %lum %lus", h, m % 60UL, s % 60UL);
+  uint32_t d = s / 86400UL;
+  uint32_t h = (s / 3600UL) % 24UL;
+  uint32_t m = (s / 60UL) % 60UL;
+  if (d)
+    snprintf(buf, sizeof(buf), "%lud %luh %lum", (unsigned long)d, (unsigned long)h, (unsigned long)m);
+  else
+    snprintf(buf, sizeof(buf), "%luh %lum %lus", (unsigned long)h, (unsigned long)m, (unsigned long)(s % 60UL));
   return String(buf);
 }
 
-static void handleRoot()
+// 64-bit microsecond timer: does not wrap like millis().
+static uint32_t uptimeSeconds()
 {
-  if (!checkAuth())
-    return;
+  return (uint32_t)(esp_timer_get_time() / 1000000LL);
+}
 
-  AppConfig &c = *rt->cfg;
-  TimeClient &timeClient = *rt->timeClient;
-  unsigned long now = millis();
-  unsigned long sinceMotion = (rt->lastMotionMs && *rt->lastMotionMs)
-                                ? (now - *rt->lastMotionMs) : 0;
+static uint32_t sinceMotionSeconds()
+{
+  if (!rt->lastMotionMs || !*rt->lastMotionMs)
+    return 0;
+  return (millis() - *rt->lastMotionMs) / 1000UL;
+}
 
-  char timeBuf[32] = "-";
-  if (timeClient.hasTime())
-  {
-    time_t t = (time_t)timeClient.GetCurrentTime();
-    struct tm *tmtime = gmtime(&t);
-    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d",
-             tmtime->tm_hour, tmtime->tm_min, tmtime->tm_sec);
-  }
+static void formatClock(char *buf, size_t len)
+{
+  struct tm lt;
+  if (rt->timeClient->now(lt))
+    snprintf(buf, len, "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+  else
+    strlcpy(buf, "--:--:--", len);
+}
 
-  String page;
-  page.reserve(4500);
+static String csrfField()
+{
+  String s = F("<input type=hidden name=csrf value=");
+  s += csrfToken;
+  s += '>';
+  return s;
+}
+
+static void pageStart(String &page)
+{
   page += F("<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">");
   page += F("<title>NixieClock</title><style>");
   page += portalCss();
   page += F("</style></head><body><header><h1>NixieClock <span>FakeGPS</span></h1></header><main>");
+}
+
+static void handleSetPasswordPage()
+{
+  String page;
+  page.reserve(2500);
+  pageStart(page);
+  page += F("<section><h2>Set a portal password</h2>"
+            "<p>The default password has to be changed before the portal can be used. "
+            "Use 8-32 characters. Your browser will then ask you to log in again as "
+            "<code>admin</code> with the new password.</p><form method=POST action=/save>");
+  page += csrfField();
+  page += F("<label>New password</label><input name=portalPassword type=password minlength=8 maxlength=32 required autofocus>"
+            "<button type=submit>Save</button></form></section></main></body></html>");
+  srv->send(200, "text/html", page);
+}
+
+static void handleRoot()
+{
+  if (!authed())
+    return;
+  if (usingDefaultPassword())
+  {
+    handleSetPasswordPage();
+    return;
+  }
+
+  AppConfig &c = *rt->cfg;
+  TimeClient &tc = *rt->timeClient;
+
+  char timeBuf[16];
+  formatClock(timeBuf, sizeof(timeBuf));
+
+  String page;
+  page.reserve(7000);
+  pageStart(page);
   page += F("<div id=msg></div>");
 
   page += F("<section><h2>Status</h2><dl>");
@@ -100,14 +217,21 @@ static void handleRoot()
   page += (*rt->blanked) ? F("ok") : F("");
   page += F(">");
   page += (*rt->blanked) ? F("yes") : F("no");
-  page += F("</dd><dt>Last sync</dt><dd class=");
-  page += timeClient.lastSyncOk() ? F("ok") : F("bad");
+  page += F("</dd><dt>Last NTP sync</dt><dd class=");
+  page += tc.lastSyncOk() ? F("ok") : F("bad");
   page += F(">");
-  page += timeClient.lastSyncOk() ? F("ok") : F("fail");
-  if (timeClient.lastError()[0])
+  if (tc.lastSyncAgeMs() == ULONG_MAX)
+    page += F("never");
+  else
   {
-    page += F(" - ");
-    page += htmlEscape(timeClient.lastError());
+    page += tc.lastSyncOk() ? F("ok, ") : F("stale, ");
+    page += formatDuration(tc.lastSyncAgeMs() / 1000UL);
+    page += F(" ago");
+  }
+  if (tc.lastError()[0])
+  {
+    page += F("</dd><dt>Time error</dt><dd class=bad>");
+    page += htmlEscape(tc.lastError());
   }
   page += F("</dd><dt>WiFi</dt><dd>");
   page += htmlEscape(WiFi.SSID());
@@ -120,27 +244,35 @@ static void handleRoot()
   page += F("</dd><dt>PIR pin</dt><dd id=p>");
   page += (*rt->pirPinState) ? F("HIGH") : F("LOW");
   page += F("</dd><dt>Since motion</dt><dd id=m>");
-  page += c.pirEnabled ? formatUptime(sinceMotion) : String(F("n/a"));
+  page += c.pirEnabled ? formatDuration(sinceMotionSeconds()) : String(F("n/a"));
   page += F("</dd><dt>Timezone</dt><dd>");
   page += htmlEscape(c.timezone);
-  if (timeClient.resolvedTimezone()[0] && strcmp(c.timezone, timeClient.resolvedTimezone()) != 0)
+  if (tc.resolvedTimezone()[0] && strcmp(c.timezone, tc.resolvedTimezone()) != 0)
   {
-    page += F(" → ");
-    page += htmlEscape(timeClient.resolvedTimezone());
+    page += F(" &rarr; ");
+    page += htmlEscape(tc.resolvedTimezone());
   }
-  page += F("</dd><dt>UTC offset</dt><dd>");
-  page += String(timeClient.utcOffsetSeconds());
-  page += F(" s</dd></dl></section>");
+  page += F("</dd><dt>POSIX TZ</dt><dd><code>");
+  page += htmlEscape(tc.posixTimezone());
+  page += F("</code></dd><dt>UTC offset</dt><dd>");
+  page += String(tc.utcOffsetSeconds());
+  page += F(" s</dd><dt>Uptime</dt><dd id=u>");
+  page += formatDuration(uptimeSeconds());
+  page += F("</dd><dt>Firmware</dt><dd>");
+  page += F(FW_VERSION);
+  page += F("</dd></dl></section>");
 
   page += F("<section><h2>Time</h2><form method=POST action=/save>");
-  page += F("<label>Timezone (<code>ip</code> or IANA, e.g. Europe/London)</label><input name=timezone type=text value=\"");
+  page += csrfField();
+  page += F("<label>Timezone: <code>ip</code>, an IANA name (e.g. Europe/London), or a POSIX TZ string</label><input name=timezone type=text value=\"");
   page += htmlEscape(c.timezone);
-  page += F("\"><label>Sync interval (minutes)</label><input name=syncMin type=number min=1 max=1440 value=");
+  page += F("\"><label>NTP sync interval (minutes)</label><input name=syncMin type=number min=1 max=1440 value=");
   page += String(c.syncIntervalMs / 60000UL);
   page += F("><div class=row><button type=submit>Save</button>");
   page += F("<button class=secondary formaction=/sync formmethod=POST>Sync now</button></div></form></section>");
 
   page += F("<section><h2>PIR / blanking</h2><form method=POST action=/save>");
+  page += csrfField();
   page += F("<label><input type=checkbox name=pirEnabled value=1");
   if (c.pirEnabled)
     page += F(" checked");
@@ -154,50 +286,61 @@ static void handleRoot()
   page += F("><button type=submit>Save</button></form></section>");
 
   page += F("<section><h2>Tests</h2><div class=row>");
-  page += F("<button class=secondary type=button onclick=\"fetch('/api/test/time').then(r=>r.text()).then(t=>msg.textContent=t)\">NTP / offset test</button>");
-  page += F("<button class=secondary type=button onclick=\"fetch('/api/test/nmea-real',{method:'POST'}).then(()=>msg.textContent='Sent real NMEA')\">Send real NMEA</button>");
-  page += F("<button class=secondary type=button onclick=\"fetch('/api/test/nmea-blank',{method:'POST'}).then(()=>msg.textContent='Sent blank NMEA')\">Send blank NMEA</button>");
-  page += F("</div><p style=color:var(--muted);font-size:.85rem>PIR pin updates live below via status poll.</p></section>");
+  page += F("<button class=secondary type=button onclick=\"fetch('/api/test/time').then(r=>r.text()).then(t=>msg.textContent=t)\">Time status</button>");
+  page += F("<button class=secondary type=button onclick=\"post('/api/test/nmea-real','Sent real NMEA')\">Send real NMEA</button>");
+  page += F("<button class=secondary type=button onclick=\"post('/api/test/nmea-blank','Sent blank NMEA')\">Send blank NMEA</button>");
+  page += F("</div><p class=note>PIR pin updates live above via status poll.</p></section>");
 
   page += F("<section><h2>Device</h2><form method=POST action=/save>");
-  page += F("<label>Portal password</label><input name=portalPassword type=password placeholder=\"leave blank to keep\">");
+  page += csrfField();
+  page += F("<label>Portal password (8-32 characters)</label><input name=portalPassword type=password minlength=8 maxlength=32 placeholder=\"leave blank to keep\">");
   page += F("<label>Hostname (mDNS)</label><input name=hostname type=text value=\"");
   page += htmlEscape(c.hostname);
   page += F("\"><div class=row><button type=submit>Save</button>");
   page += F("<button class=secondary formaction=/reboot formmethod=POST>Reboot</button>");
   page += F("<button class=secondary formaction=/wifi-setup formmethod=POST>Open WiFi setup</button></div></form>");
-  page += F("<p style=color:var(--muted);font-size:.85rem>Portal: http://");
+  page += F("<p class=note>Portal: http://");
   page += htmlEscape(c.hostname);
   page += F(".local - WiFi setup also via double-reset.</p></section>");
 
-  page += F("<script>const msg=document.getElementById('msg');"
+  page += F("<section><h2>Firmware</h2><p>Running <b>");
+  page += F(FW_VERSION);
+  page += F("</b>. Space for an update: ");
+  page += String(ESP.getFreeSketchSpace() / 1024UL);
+  page += F(" KB.</p><input type=file id=fw accept=.bin><div class=row>"
+            "<button type=button onclick=upFw()>Upload and update</button></div>"
+            "<progress id=fwp max=100 value=0 hidden></progress>"
+            "<p class=note>Upload the <code>fake_GPS.ino.bin</code> application image (not the merged/bootloader image). "
+            "The device reboots when the upload has been verified. Settings are kept.</p></section>");
+
+  page += F("<script>const msg=document.getElementById('msg');const CSRF='");
+  page += csrfToken;
+  page += F("';"
+            "function post(u,m){fetch(u,{method:'POST',headers:{'X-CSRF-Token':CSRF}})"
+            ".then(r=>r.text().then(t=>msg.textContent=r.ok?(m||t):t)).catch(()=>msg.textContent='Request failed')}"
+            "function upFw(){const f=fw.files[0];if(!f){msg.textContent='Choose a .bin file first';return}"
+            "const fd=new FormData();fd.append('firmware',f,f.name);const x=new XMLHttpRequest();"
+            "x.open('POST','/update');x.setRequestHeader('X-CSRF-Token',CSRF);"
+            "x.upload.onprogress=e=>{if(e.lengthComputable){fwp.hidden=false;fwp.value=e.loaded*100/e.total}};"
+            "x.onload=()=>{msg.textContent=x.responseText;if(x.status==200)setTimeout(()=>location.reload(),15000)};"
+            "x.onerror=()=>msg.textContent='Upload failed (connection lost)';"
+            "msg.textContent='Uploading...';x.send(fd)}"
             "setInterval(()=>fetch('/api/status').then(r=>r.json()).then(j=>{"
             "t.textContent=j.time;b.textContent=j.blanked?'yes':'no';b.className=j.blanked?'ok':'';"
             "r.textContent=j.rssi+' dBm';p.textContent=j.pir?'HIGH':'LOW';"
-            "m.textContent=j.pirEnabled?(j.sinceMotion||'0s'):'n/a';"
-            "}),2000);</script></main></body></html>");
+            "m.textContent=j.pirEnabled?j.sinceMotion:'n/a';u.textContent=j.uptime;"
+            "}).catch(()=>{}),2000);</script></main></body></html>");
 
   srv->send(200, "text/html", page);
 }
 
 static void handleApiStatus()
 {
-  if (!checkAuth())
+  if (!guardGet())
     return;
 
-  unsigned long now = millis();
-  char timeBuf[16] = "--:--:--";
-  if (rt->timeClient->hasTime())
-  {
-    time_t t = (time_t)rt->timeClient->GetCurrentTime();
-    struct tm *tmtime = gmtime(&t);
-    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d",
-             tmtime->tm_hour, tmtime->tm_min, tmtime->tm_sec);
-  }
-
-  unsigned long since = (rt->lastMotionMs && *rt->lastMotionMs) ? (now - *rt->lastMotionMs) : 0;
-  char sinceBuf[24];
-  snprintf(sinceBuf, sizeof(sinceBuf), "%lus", since / 1000UL);
+  char timeBuf[16];
+  formatClock(timeBuf, sizeof(timeBuf));
 
   String json = F("{\"time\":\"");
   json += timeBuf;
@@ -210,101 +353,122 @@ static void handleApiStatus()
   json += F(",\"pirEnabled\":");
   json += rt->cfg->pirEnabled ? F("true") : F("false");
   json += F(",\"sinceMotion\":\"");
-  json += sinceBuf;
-  json += F("\"}");
+  json += formatDuration(sinceMotionSeconds());
+  json += F("\",\"uptime\":\"");
+  json += formatDuration(uptimeSeconds());
+  json += F("\",\"version\":\"" FW_VERSION "\"}");
   srv->send(200, "application/json", json);
+}
+
+static void redirectHome()
+{
+  srv->sendHeader("Location", "/", true);
+  srv->send(303, "text/plain", "");
 }
 
 static void handleSave()
 {
-  if (!checkAuth())
+  if (!guardPost(true))
     return;
 
   AppConfig &c = *rt->cfg;
   bool touched = false;
 
-  if (srv->hasArg("timezone"))
-  {
-    strncpy(c.timezone, srv->arg("timezone").c_str(), sizeof(c.timezone) - 1);
-    c.timezone[sizeof(c.timezone) - 1] = '\0';
-    if (c.timezone[0] == '\0')
-      strncpy(c.timezone, "ip", sizeof(c.timezone) - 1);
-    rt->timeClient->setTimezone(c.timezone);
-    touched = true;
-  }
-  if (srv->hasArg("syncMin"))
-  {
-    unsigned long mins = srv->arg("syncMin").toInt();
-    if (mins < 1)
-      mins = 1;
-    if (mins > 1440)
-      mins = 1440;
-    c.syncIntervalMs = mins * 60000UL;
-    rt->timeClient->setAskFrequency(c.syncIntervalMs);
-    touched = true;
-  }
-  // PIR form posts blankHour/pirMin; unchecked checkbox omits pirEnabled
-  if (srv->hasArg("pirMin") || srv->hasArg("blankHour") || srv->hasArg("blankMinute"))
-  {
-    c.pirEnabled = srv->hasArg("pirEnabled");
-    if (srv->hasArg("pirMin"))
-    {
-      unsigned long mins = srv->arg("pirMin").toInt();
-      if (mins < 1)
-        mins = 1;
-      c.pirTimeoutMs = mins * 60000UL;
-    }
-    if (srv->hasArg("blankHour"))
-      c.blankHour = constrain(srv->arg("blankHour").toInt(), 0, 23);
-    if (srv->hasArg("blankMinute"))
-      c.blankMinute = constrain(srv->arg("blankMinute").toInt(), 0, 59);
-    touched = true;
-  }
-  if (srv->hasArg("portalPassword"))
+  if (srv->hasArg("portalPassword") && srv->arg("portalPassword").length() > 0)
   {
     String pw = srv->arg("portalPassword");
-    if (pw.length() > 0)
+    if (!configPasswordAcceptable(pw.c_str()))
     {
-      strncpy(c.portalPassword, pw.c_str(), sizeof(c.portalPassword) - 1);
-      c.portalPassword[sizeof(c.portalPassword) - 1] = '\0';
-      touched = true;
+      srv->send(400, "text/plain", F("Password must be 8-32 characters and not the default. Go back and try again."));
+      return;
+    }
+    strlcpy(c.portalPassword, pw.c_str(), sizeof(c.portalPassword));
+    touched = true;
+  }
+
+  // Until the default password is replaced, only the password can be set.
+  if (usingDefaultPassword())
+  {
+    if (!touched)
+    {
+      sendPasswordRequired();
+      return;
     }
   }
-  if (srv->hasArg("hostname"))
+  else
   {
-    strncpy(c.hostname, srv->arg("hostname").c_str(), sizeof(c.hostname) - 1);
-    c.hostname[sizeof(c.hostname) - 1] = '\0';
-    for (char *p = c.hostname; *p; ++p)
+    if (srv->hasArg("timezone"))
     {
-      if (*p >= 'A' && *p <= 'Z')
-        *p = *p - 'A' + 'a';
-      else if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-'))
-        *p = '-';
+      strlcpy(c.timezone, srv->arg("timezone").c_str(), sizeof(c.timezone));
+      if (c.timezone[0] == '\0')
+        strlcpy(c.timezone, "ip", sizeof(c.timezone));
+      rt->timeClient->setTimezone(c.timezone);
+      touched = true;
     }
-    if (c.hostname[0] == '\0')
-      strncpy(c.hostname, "nixieclock", sizeof(c.hostname) - 1);
-    touched = true;
+    if (srv->hasArg("syncMin"))
+    {
+      long mins = srv->arg("syncMin").toInt();
+      mins = constrain(mins, 1L, 1440L);
+      c.syncIntervalMs = (unsigned long)mins * 60000UL;
+      rt->timeClient->setSyncInterval(c.syncIntervalMs);
+      touched = true;
+    }
+    // PIR form posts blankHour/pirMin; unchecked checkbox omits pirEnabled
+    if (srv->hasArg("pirMin") || srv->hasArg("blankHour") || srv->hasArg("blankMinute"))
+    {
+      c.pirEnabled = srv->hasArg("pirEnabled");
+      if (srv->hasArg("pirMin"))
+      {
+        long mins = srv->arg("pirMin").toInt();
+        mins = constrain(mins, 1L, 10080L);
+        c.pirTimeoutMs = (unsigned long)mins * 60000UL;
+      }
+      if (srv->hasArg("blankHour"))
+        c.blankHour = constrain(srv->arg("blankHour").toInt(), 0, 23);
+      if (srv->hasArg("blankMinute"))
+        c.blankMinute = constrain(srv->arg("blankMinute").toInt(), 0, 59);
+      touched = true;
+    }
+    if (srv->hasArg("hostname"))
+    {
+      char host[sizeof(c.hostname)];
+      strlcpy(host, srv->arg("hostname").c_str(), sizeof(host));
+      for (char *p = host; *p; ++p)
+      {
+        if (*p >= 'A' && *p <= 'Z')
+          *p = *p - 'A' + 'a';
+        else if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-'))
+          *p = '-';
+      }
+      if (host[0] == '\0')
+        strlcpy(host, "nixieclock", sizeof(host));
+      if (strcmp(host, c.hostname) != 0)
+      {
+        strlcpy(c.hostname, host, sizeof(c.hostname));
+        touched = true;
+        if (rt->hostnameChanged)
+          rt->hostnameChanged();
+      }
+    }
   }
 
   if (touched)
     configSave(c);
 
-  srv->sendHeader("Location", "/", true);
-  srv->send(302, "text/plain", "");
+  redirectHome();
 }
 
 static void handleSync()
 {
-  if (!checkAuth())
+  if (!guardPost())
     return;
   rt->timeClient->forceSync();
-  srv->sendHeader("Location", "/", true);
-  srv->send(302, "text/plain", "");
+  redirectHome();
 }
 
 static void handleReboot()
 {
-  if (!checkAuth())
+  if (!guardPost())
     return;
   srv->send(200, "text/plain", F("Rebooting..."));
   delay(500);
@@ -313,7 +477,7 @@ static void handleReboot()
 
 static void handleWifiSetup()
 {
-  if (!checkAuth())
+  if (!guardPost())
     return;
   srv->send(200, "text/plain", F("Entering WiFi setup..."));
   delay(300);
@@ -321,16 +485,16 @@ static void handleWifiSetup()
     rt->requestWifiPortal();
 }
 
-static void handleTestWta()
+static void handleTestTime()
 {
-  if (!checkAuth())
+  if (!guardGet())
     return;
-  srv->send(200, "text/plain", rt->timeClient->testFetch());
+  srv->send(200, "text/plain", rt->timeClient->status());
 }
 
 static void handleTestNmeaReal()
 {
-  if (!checkAuth())
+  if (!guardPost())
     return;
   if (rt->emitRealNmea)
     rt->emitRealNmea();
@@ -339,31 +503,123 @@ static void handleTestNmeaReal()
 
 static void handleTestNmeaBlank()
 {
-  if (!checkAuth())
+  if (!guardPost())
     return;
   if (rt->emitBlankNmea)
     rt->emitBlankNmea();
   srv->send(200, "text/plain", F("ok"));
 }
 
-void webPortalBegin(ESP8266WebServer &server, PortalRuntime &runtime)
+// Streams the uploaded image straight into the inactive OTA partition.
+// Auth and CSRF are checked on the first chunk, before anything is written:
+// Update.end() marks the new image bootable, so a request that is refused
+// only in the final handler would already be too late.
+static void handleUpdateUpload()
+{
+  HTTPUpload &up = srv->upload();
+  switch (up.status)
+  {
+    case UPLOAD_FILE_START:
+      otaGotFile = true;
+      otaErr = "";
+      otaAllowed = srv->authenticate("admin", rt->cfg->portalPassword) && csrfOk() && !usingDefaultPassword();
+      if (!otaAllowed)
+      {
+        otaErr = F("not authorised");
+        return;
+      }
+      Serial.printf("OTA: receiving %s\n", up.filename.c_str());
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH))
+        otaErr = Update.errorString();
+      break;
+
+    case UPLOAD_FILE_WRITE:
+      if (!otaAllowed || otaErr.length())
+        return;
+      if (Update.write(up.buf, up.currentSize) != up.currentSize)
+      {
+        otaErr = Update.errorString();
+        Update.abort();
+      }
+      break;
+
+    case UPLOAD_FILE_END:
+      if (!otaAllowed || otaErr.length())
+        return;
+      if (Update.end(true))
+        Serial.printf("OTA: %u bytes written\n", (unsigned)up.totalSize);
+      else
+        otaErr = Update.errorString();
+      break;
+
+    case UPLOAD_FILE_ABORTED:
+      if (otaAllowed && Update.isRunning())
+        Update.abort();
+      otaErr = F("upload aborted");
+      break;
+  }
+}
+
+static void handleUpdateDone()
+{
+  bool gotFile = otaGotFile;
+  bool allowed = otaAllowed;
+  String err = otaErr;
+  otaGotFile = otaAllowed = false;
+  otaErr = "";
+
+  if (!guardPost())
+    return;
+  if (!gotFile)
+  {
+    srv->send(400, "text/plain", F("No firmware file received."));
+    return;
+  }
+  if (!allowed)
+  {
+    srv->send(403, "text/plain", F("Not authorised."));
+    return;
+  }
+  if (err.length())
+  {
+    Serial.print(F("OTA failed: "));
+    Serial.println(err);
+    srv->send(500, "text/plain", String(F("Update failed: ")) + err);
+    return;
+  }
+
+  srv->sendHeader("Connection", "close");
+  srv->send(200, "text/plain", F("Update OK - rebooting. This page reloads in 15 s."));
+  delay(1000);
+  ESP.restart();
+}
+
+void webPortalBegin(WebServer &server, PortalRuntime &runtime)
 {
   srv = &server;
   rt = &runtime;
 
+  // WiFi is up by now, so esp_random() is a true RNG.
+  for (int i = 0; i < 4; i++)
+    snprintf(csrfToken + i * 8, 9, "%08lx", (unsigned long)esp_random());
+
+  static const char *headerKeys[] = {CSRF_HEADER};
+  server.collectHeaders(headerKeys, 1);
+
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/status", HTTP_GET, handleApiStatus);
-  server.on("/api/test/time", HTTP_GET, handleTestWta);
+  server.on("/api/test/time", HTTP_GET, handleTestTime);
   server.on("/api/test/nmea-real", HTTP_POST, handleTestNmeaReal);
   server.on("/api/test/nmea-blank", HTTP_POST, handleTestNmeaBlank);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/sync", HTTP_POST, handleSync);
   server.on("/reboot", HTTP_POST, handleReboot);
   server.on("/wifi-setup", HTTP_POST, handleWifiSetup);
+  server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
   server.begin();
 }
 
-void webPortalHandle(ESP8266WebServer &server)
+void webPortalHandle(WebServer &server)
 {
   server.handleClient();
 }

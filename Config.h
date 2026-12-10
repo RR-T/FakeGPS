@@ -3,6 +3,11 @@
 
 #include <Arduino.h>
 
+// Shipped default. The LAN portal refuses everything except setting a new
+// password until this has been changed.
+#define DEFAULT_PORTAL_PASSWORD "nixie"
+#define MIN_PORTAL_PASSWORD_LEN 8
+
 struct AppConfig {
   char portalPassword[33];
   char hostname[33];
@@ -17,5 +22,8 @@ struct AppConfig {
 void configSetDefaults(AppConfig &cfg);
 bool configLoad(AppConfig &cfg);
 bool configSave(const AppConfig &cfg);
+// 8..32 chars and not the default.
+bool configPasswordAcceptable(const char *pw);
+bool configUsingDefaultPassword(const AppConfig &cfg);
 
 #endif

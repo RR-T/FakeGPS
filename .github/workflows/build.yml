@@ -1,0 +1,35 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # arduino-cli requires the sketch folder name to match fake_GPS.ino
+      - uses: actions/checkout@v4
+        with:
+          path: fake_GPS
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Update indexes
+        run: |
+          arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli lib update-index
+
+      - name: Compile (pinned profile in sketch.yaml)
+        working-directory: fake_GPS
+        run: arduino-cli compile --profile xiao_esp32s3_plus --warnings default --export-binaries --output-dir build .
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: fake_GPS-${{ github.sha }}
+          path: |
+            fake_GPS/build/fake_GPS.ino.bin
+            fake_GPS/build/fake_GPS.ino.merged.bin
+          if-no-files-found: warn

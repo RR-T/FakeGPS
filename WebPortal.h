@@ -1,7 +1,7 @@
 #ifndef WEB_PORTAL_H
 #define WEB_PORTAL_H
 
-#include <ESP8266WebServer.h>
+#include <WebServer.h>
 #include "Config.h"
 #include "TimeClient.h"
 
@@ -15,10 +15,11 @@ struct PortalRuntime {
   void (*emitRealNmea)();
   void (*emitBlankNmea)();
   void (*requestWifiPortal)();
+  void (*hostnameChanged)();
 };
 
-void webPortalBegin(ESP8266WebServer &server, PortalRuntime &rt);
-void webPortalHandle(ESP8266WebServer &server);
+void webPortalBegin(WebServer &server, PortalRuntime &rt);
+void webPortalHandle(WebServer &server);
 const char *portalCss();
 
 #endif

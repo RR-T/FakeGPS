@@ -54,8 +54,8 @@ Clock settings: GPS format, 9600 baud, UTC offset 0.
 
 ## First setup
 
-1. Install [Arduino-ESP32](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html) (the version pinned in [`sketch.yaml`](sketch.yaml)), board **`XIAO_ESP32S3_PLUS`**.
-2. In the board menu set **USB CDC On Boot: Enabled** (debug logs go over USB) and pick a partition scheme with **two app (OTA) slots** and a data partition labelled `spiffs` (LittleFS mounts that partition; config is `/config.json`). The default scheme has both.
+1. Install [Arduino-ESP32](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html) (the version pinned in [`sketch.yaml`](sketch.yaml)), board **`XIAO_ESP32S3_PLUS`** (board id `XIAO_ESP32S3_Plus`).
+2. In the board menu set **USB CDC On Boot: Enabled** (debug logs go over USB) and set **Partition Scheme: Default with spiffs (3MB APP/1.5MB SPIFFS)**. This matters: the board's default is a FAT scheme with no `spiffs` partition, so LittleFS (config in `/config.json`) would fail to mount. The spiffs scheme also has the two app slots that firmware updates need.
 3. Power the board. With no saved WiFi (or after double-reset / **Open WiFi setup**), join SoftAP **`NixieClock-AP`** and open `http://192.168.4.1`.
 4. Select your WiFi and set:
    - **Portal password** - LAN UI login, 8-32 characters (the field is never prefilled, since the setup AP is open)

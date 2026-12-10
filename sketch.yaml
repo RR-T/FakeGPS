@@ -5,7 +5,10 @@
 profiles:
   xiao_esp32s3_plus:
     notes: Seeed XIAO ESP32S3 Plus
-    fqbn: esp32:esp32:XIAO_ESP32S3_PLUS
+    # Board id is case-sensitive (the IDE shows it as XIAO_ESP32S3_PLUS).
+    # The board's first partition menu entry is a FAT scheme with no spiffs
+    # partition, so LittleFS would not mount: pin the OTA + spiffs layout.
+    fqbn: esp32:esp32:XIAO_ESP32S3_Plus:PartitionScheme=default_8MB
     platforms:
       - platform: esp32:esp32 (3.2.0)
         platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
